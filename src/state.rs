@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 use tokio_rustls::{TlsAcceptor, TlsConnector};
 
 use crate::ca::CertAuthority;
+use crate::http_util::Upstream;
 use crate::models::{Finding, InterceptView, MatchReplaceRule, Transaction, TransactionSummary};
 
 const MAX_HISTORY: usize = 10_000;
@@ -33,11 +34,14 @@ pub struct AppState {
     pub tls_connector: TlsConnector,
     pub proxy_port: u16,
     pub web_port: u16,
+    /// True when the proxy is bound to a non-loopback interface.
+    pub proxy_exposed: bool,
 
     history: Mutex<Vec<Transaction>>,
     findings: Mutex<Vec<Finding>>,
     rules: Mutex<Vec<MatchReplaceRule>>,
     scope: Mutex<Vec<String>>,
+    upstream: Mutex<Option<Upstream>>,
     pending: Mutex<HashMap<u64, PendingIntercept>>,
 
     intercept_enabled: AtomicBool,
@@ -54,6 +58,7 @@ impl AppState {
         tls_connector: TlsConnector,
         proxy_port: u16,
         web_port: u16,
+        proxy_exposed: bool,
     ) -> Self {
         Self {
             ca,
@@ -61,10 +66,12 @@ impl AppState {
             tls_connector,
             proxy_port,
             web_port,
+            proxy_exposed,
             history: Mutex::new(Vec::new()),
             findings: Mutex::new(Vec::new()),
             rules: Mutex::new(Vec::new()),
             scope: Mutex::new(Vec::new()),
+            upstream: Mutex::new(None),
             pending: Mutex::new(HashMap::new()),
             intercept_enabled: AtomicBool::new(false),
             txn_counter: AtomicU64::new(0),
@@ -174,6 +181,16 @@ impl AppState {
         *self.scope.lock().unwrap() = hosts;
     }
 
+    // ---- Upstream proxy ----
+
+    pub fn upstream(&self) -> Option<Upstream> {
+        self.upstream.lock().unwrap().clone()
+    }
+
+    pub fn set_upstream(&self, up: Option<Upstream>) {
+        *self.upstream.lock().unwrap() = up;
+    }
+
     /// A host is in scope if scope is empty (everything) or any entry matches.
     pub fn in_scope(&self, host: &str) -> bool {
         let s = self.scope.lock().unwrap();
@@ -205,16 +222,22 @@ impl AppState {
     }
 
     /// Register an intercepted request and return a receiver to await on.
-    pub fn enqueue_intercept(
+    ///
+    /// Returns `None` if interception was disabled concurrently, so the caller
+    /// forwards the request directly instead of hanging forever. The enabled
+    /// check and the insert happen under the same lock that `set_intercept`
+    /// takes when draining, which closes the enable/disable race.
+    pub fn try_enqueue_intercept(
         &self,
         view: InterceptView,
-    ) -> oneshot::Receiver<InterceptDecision> {
+    ) -> Option<oneshot::Receiver<InterceptDecision>> {
+        let mut pending = self.pending.lock().unwrap();
+        if !self.intercept_enabled.load(Ordering::SeqCst) {
+            return None;
+        }
         let (tx, rx) = oneshot::channel();
-        self.pending
-            .lock()
-            .unwrap()
-            .insert(view.id, PendingIntercept { view, sender: tx });
-        rx
+        pending.insert(view.id, PendingIntercept { view, sender: tx });
+        Some(rx)
     }
 
     pub fn pending_intercepts(&self) -> Vec<InterceptView> {

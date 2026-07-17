@@ -3,17 +3,42 @@
 use std::sync::Arc;
 
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::client::conn::http1;
 use hyper::Request;
 use hyper_util::rt::TokioIo;
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{DigitallySignedStruct, SignatureScheme};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio_rustls::TlsConnector;
 
 type AnyError = Box<dyn std::error::Error + Send + Sync>;
+
+/// Maximum response/request body size buffered in memory (defends against OOM
+/// and never-ending chunked streams). Downloads larger than this are refused.
+pub const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
+
+/// An upstream proxy to chain outbound requests through.
+#[derive(Clone)]
+pub struct Upstream {
+    pub host: String,
+    pub port: u16,
+}
+
+impl Upstream {
+    /// Parse a `host:port` string (an optional `http://` scheme is stripped).
+    pub fn parse(s: &str) -> Option<Self> {
+        let s = s.trim().trim_start_matches("http://").trim_start_matches("https://");
+        let s = s.trim_end_matches('/');
+        let (host, port) = s.rsplit_once(':')?;
+        Some(Self {
+            host: host.to_string(),
+            port: port.parse().ok()?,
+        })
+    }
+}
 
 /// A parsed raw HTTP request (as edited in Repeater/Intruder).
 pub struct ParsedRequest {
@@ -133,7 +158,44 @@ fn is_hop_by_hop(name: &str) -> bool {
     )
 }
 
+/// Open a TCP tunnel to `host:port` via an upstream proxy using CONNECT.
+async fn connect_via_proxy(
+    up: &Upstream,
+    host: &str,
+    port: u16,
+) -> Result<TcpStream, AnyError> {
+    let mut stream = TcpStream::connect((up.host.as_str(), up.port)).await?;
+    stream.set_nodelay(true).ok();
+    let req = format!(
+        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: keep-alive\r\n\r\n"
+    );
+    stream.write_all(req.as_bytes()).await?;
+
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 1024];
+    loop {
+        let n = stream.read(&mut tmp).await?;
+        if n == 0 {
+            return Err("upstream proxy closed the connection during CONNECT".into());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            break;
+        }
+        if buf.len() > 65536 {
+            return Err("oversized CONNECT response from upstream proxy".into());
+        }
+    }
+    let head = String::from_utf8_lossy(&buf);
+    let status_line = head.lines().next().unwrap_or("");
+    if !status_line.contains(" 200") {
+        return Err(format!("upstream proxy refused CONNECT: {status_line}").into());
+    }
+    Ok(stream)
+}
+
 /// Send a request to an upstream server and return the fully-buffered response.
+#[allow(clippy::too_many_arguments)]
 pub async fn send_upstream(
     scheme: &str,
     host: &str,
@@ -143,6 +205,7 @@ pub async fn send_upstream(
     headers: &[(String, String)],
     body: &[u8],
     tls: &TlsConnector,
+    upstream: Option<Upstream>,
 ) -> Result<UpstreamResponse, AnyError> {
     let mut builder = Request::builder().method(method).uri(path);
     let mut has_host = false;
@@ -171,8 +234,15 @@ pub async fn send_upstream(
     }
     let req = builder.body(Full::new(Bytes::from(body.to_vec())))?;
 
-    let tcp = TcpStream::connect((host, port)).await?;
-    tcp.set_nodelay(true).ok();
+    // Establish the transport: either directly or tunnelled through an upstream proxy.
+    let tcp = match upstream {
+        Some(up) => connect_via_proxy(&up, host, port).await?,
+        None => {
+            let t = TcpStream::connect((host, port)).await?;
+            t.set_nodelay(true).ok();
+            t
+        }
+    };
 
     if scheme == "https" {
         let server_name = ServerName::try_from(host.to_string())?;
@@ -206,7 +276,16 @@ where
         .iter()
         .map(|(k, v)| (k.to_string(), String::from_utf8_lossy(v.as_bytes()).to_string()))
         .collect();
-    let body = resp.into_body().collect().await?.to_bytes().to_vec();
+    let body = match Limited::new(resp.into_body(), MAX_BODY_BYTES).collect().await {
+        Ok(c) => c.to_bytes().to_vec(),
+        Err(_) => {
+            return Err(format!(
+                "response body exceeded {} MB limit",
+                MAX_BODY_BYTES / (1024 * 1024)
+            )
+            .into())
+        }
+    };
 
     Ok(UpstreamResponse {
         status,

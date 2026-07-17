@@ -325,6 +325,7 @@ async fn send(
         &parsed.headers,
         &parsed.body,
         &state.tls_connector,
+        state.upstream(),
     )
     .await
     .ok()

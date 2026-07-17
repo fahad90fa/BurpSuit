@@ -156,16 +156,38 @@ fn build_combinations(
     combos
 }
 
+/// The number of requests the attack would generate with no cap applied.
+fn theoretical_total(
+    attack_type: &str,
+    positions: usize,
+    sets: &[Vec<String>],
+) -> usize {
+    if positions == 0 {
+        return 0;
+    }
+    match attack_type {
+        "batteringram" => payload_set(sets, 0).len(),
+        "pitchfork" => (0..positions)
+            .map(|i| payload_set(sets, i).len())
+            .min()
+            .unwrap_or(0),
+        "clusterbomb" => (0..positions)
+            .map(|i| payload_set(sets, i).len())
+            .fold(1usize, |acc, n| acc.saturating_mul(n)),
+        _ => positions.saturating_mul(payload_set(sets, 0).len()),
+    }
+}
+
 pub async fn run_attack(state: &Arc<AppState>, req: IntruderRequest) -> IntruderResponse {
     let (segs, bases) = split_template(&req.template);
     let positions = bases.len();
 
+    let total = theoretical_total(&req.attack_type, positions, &req.payload_sets);
     let mut combos = build_combinations(&req.attack_type, positions, &bases, &req.payload_sets);
-    let total = combos.len();
-    let truncated = total > MAX_REQUESTS;
-    if truncated {
+    if combos.len() > MAX_REQUESTS {
         combos.truncate(MAX_REQUESTS);
     }
+    let truncated = total > combos.len();
 
     let scheme = if req.tls { "https" } else { "http" };
     let host = Arc::new(req.host);
@@ -190,6 +212,7 @@ pub async fn run_attack(state: &Arc<AppState>, req: IntruderRequest) -> Intruder
                         &parsed.headers,
                         &parsed.body,
                         &state.tls_connector,
+                        state.upstream(),
                     )
                     .await
                     {

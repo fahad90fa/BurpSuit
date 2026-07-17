@@ -30,6 +30,7 @@ httparse = "1"
 futures = "0.3"
 regex = "1"
 urlencoding = "2"
+eframe = "0.35"
 
 [profile.release]
 opt-level = 3

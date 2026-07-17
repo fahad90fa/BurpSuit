@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use base64::Engine;
 use bytes::Bytes;
-use http_body_util::{BodyExt, Full};
+use http_body_util::{BodyExt, Full, Limited};
 use hyper::body::Incoming;
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -60,6 +60,16 @@ pub async fn run(state: Arc<AppState>, addr: SocketAddr) -> std::io::Result<()> 
 }
 
 /// Top-level dispatch: CONNECT (TLS MITM) vs absolute-form (plain HTTP) vs local page.
+/// A host that resolves to the local machine — blocked when the proxy is
+/// exposed so remote clients can't reach the localhost-only control API.
+fn is_loopback_target(host: &str) -> bool {
+    let h = host.trim_start_matches('[').trim_end_matches(']');
+    h == "localhost"
+        || h == "::1"
+        || h == "0.0.0.0"
+        || h.starts_with("127.")
+}
+
 async fn dispatch(req: Request<Incoming>, state: Arc<AppState>) -> Result<FullResponse, Infallible> {
     if req.method() == Method::CONNECT {
         return handle_connect(req, state).await;
@@ -73,6 +83,12 @@ async fn dispatch(req: Request<Incoming>, state: Arc<AppState>) -> Result<FullRe
 
     match host {
         Some(h) if h != "freeburp" && h != "burp" => {
+            if state.proxy_exposed && is_loopback_target(&h) {
+                return Ok(text_response(
+                    StatusCode::FORBIDDEN,
+                    "FreeBurp: refusing to proxy to a loopback address on an exposed proxy",
+                ));
+            }
             let scheme = uri.scheme_str().unwrap_or("http").to_string();
             let port = uri.port_u16().unwrap_or(80);
             let path = uri
@@ -108,6 +124,13 @@ async fn handle_connect(
             ))
         }
     };
+
+    if state.proxy_exposed && is_loopback_target(&host) {
+        return Ok(text_response(
+            StatusCode::FORBIDDEN,
+            "FreeBurp: refusing to tunnel to a loopback address on an exposed proxy",
+        ));
+    }
 
     let state2 = state.clone();
     tokio::spawn(async move {
@@ -183,9 +206,14 @@ async fn proxy_request(
     // Keep responses human-readable by not negotiating compression upstream.
     headers.retain(|(k, _)| !k.eq_ignore_ascii_case("accept-encoding"));
 
-    let req_body = match body.collect().await {
+    let req_body = match Limited::new(body, http_util::MAX_BODY_BYTES).collect().await {
         Ok(c) => c.to_bytes().to_vec(),
-        Err(_) => Vec::new(),
+        Err(_) => {
+            return Ok(text_response(
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "FreeBurp: request body too large or read error",
+            ))
+        }
     };
 
     let url = build_url(&scheme, &host, port, &path);
@@ -207,16 +235,17 @@ async fn proxy_request(
             scheme: scheme.clone(),
             raw_b64: b64(&raw_req),
         };
-        let rx = state.enqueue_intercept(view);
-        match rx.await {
-            Ok(InterceptDecision::Forward(edited)) => raw_req = edited,
-            Ok(InterceptDecision::Drop) => {
-                return Ok(text_response(
-                    StatusCode::BAD_GATEWAY,
-                    "Request dropped by FreeBurp",
-                ));
+        if let Some(rx) = state.try_enqueue_intercept(view) {
+            match rx.await {
+                Ok(InterceptDecision::Forward(edited)) => raw_req = edited,
+                Ok(InterceptDecision::Drop) => {
+                    return Ok(text_response(
+                        StatusCode::BAD_GATEWAY,
+                        "Request dropped by FreeBurp",
+                    ));
+                }
+                Err(_) => {}
             }
-            Err(_) => {}
         }
     }
 
@@ -241,6 +270,7 @@ async fn proxy_request(
         &parsed.headers,
         &parsed.body,
         &state.tls_connector,
+        state.upstream(),
     )
     .await;
 
@@ -404,39 +434,58 @@ fn build_client_response(status: u16, headers: &[(String, String)], body: Vec<u8
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
-/// Apply match/replace rules of a given side ("request" | "response") to raw bytes.
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack
+        .windows(needle.len())
+        .position(|w| w == needle)
+}
+
+/// Apply match/replace rules of a given side ("request" | "response") at the
+/// byte level. Header rules operate on the (textual) header block; body rules
+/// operate on raw bytes so binary bodies are never corrupted. When only header
+/// rules are enabled, the body is passed through completely untouched.
 fn apply_rules(raw: Vec<u8>, rules: &[MatchReplaceRule], side: &str) -> Vec<u8> {
     let header_kind = format!("{side}_header");
     let body_kind = format!("{side}_body");
-    let relevant = rules
-        .iter()
-        .any(|r| r.enabled && (r.kind == header_kind || r.kind == body_kind));
-    if !relevant {
+    let any_header = rules.iter().any(|r| r.enabled && r.kind == header_kind);
+    let any_body = rules.iter().any(|r| r.enabled && r.kind == body_kind);
+    if !any_header && !any_body {
         return raw;
     }
 
-    let text = String::from_utf8_lossy(&raw).into_owned();
-    let (mut head, mut body) = match text.split_once("\r\n\r\n") {
-        Some((h, b)) => (h.to_string(), b.to_string()),
-        None => (text.clone(), String::new()),
+    let (head_bytes, body_bytes) = match find_subsequence(&raw, b"\r\n\r\n") {
+        Some(i) => (raw[..i].to_vec(), raw[i + 4..].to_vec()),
+        None => (raw.clone(), Vec::new()),
     };
 
-    for r in rules {
-        if !r.enabled {
-            continue;
-        }
-        let re = match Regex::new(&r.match_str) {
-            Ok(re) => re,
-            Err(_) => continue,
-        };
-        if r.kind == header_kind {
-            head = re.replace_all(&head, r.replace_str.as_str()).into_owned();
-        } else if r.kind == body_kind {
-            body = re.replace_all(&body, r.replace_str.as_str()).into_owned();
+    // Header rules: headers are ASCII text, safe to process as a string.
+    let mut head = String::from_utf8_lossy(&head_bytes).into_owned();
+    if any_header {
+        for r in rules {
+            if r.enabled && r.kind == header_kind {
+                if let Ok(re) = Regex::new(&r.match_str) {
+                    head = re.replace_all(&head, r.replace_str.as_str()).into_owned();
+                }
+            }
         }
     }
 
-    format!("{head}\r\n\r\n{body}").into_bytes()
+    // Body rules: operate on raw bytes to preserve binary content.
+    let mut body = body_bytes;
+    if any_body {
+        for r in rules {
+            if r.enabled && r.kind == body_kind {
+                if let Ok(re) = regex::bytes::Regex::new(&r.match_str) {
+                    body = re.replace_all(&body, r.replace_str.as_bytes()).into_owned();
+                }
+            }
+        }
+    }
+
+    let mut out = head.into_bytes();
+    out.extend_from_slice(b"\r\n\r\n");
+    out.extend_from_slice(&body);
+    out
 }
 
 /// Minimal response parser used after applying response rules.

@@ -48,12 +48,13 @@ fn html_encode(s: &str) -> String {
 }
 
 fn html_decode(s: &str) -> String {
-    s.replace("&amp;", "&")
-        .replace("&lt;", "<")
+    // Decode &amp; last so an encoded entity like &amp;lt; round-trips correctly.
+    s.replace("&lt;", "<")
         .replace("&gt;", ">")
         .replace("&quot;", "\"")
         .replace("&#x27;", "'")
         .replace("&#39;", "'")
+        .replace("&amp;", "&")
 }
 
 fn hex_decode(s: &str) -> Result<String, String> {

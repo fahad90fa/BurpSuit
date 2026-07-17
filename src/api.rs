@@ -67,7 +67,23 @@ pub async fn run(state: Arc<AppState>, addr: SocketAddr) -> std::io::Result<()> 
     }
 }
 
+fn is_local_host(host: &str) -> bool {
+    let h = host.rsplit_once(':').map(|(h, _)| h).unwrap_or(host);
+    let h = h.trim_start_matches('[').trim_end_matches(']');
+    h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
 async fn handle(req: Request<Incoming>, state: Arc<AppState>) -> Result<FullResponse, Infallible> {
+    // Reject requests whose Host header isn't loopback. The control API is
+    // unauthenticated and localhost-bound; this defeats DNS-rebinding attacks
+    // where a victim's browser is tricked into resolving an attacker domain to
+    // 127.0.0.1 and issuing cross-origin requests to it.
+    if let Some(h) = req.headers().get(hyper::header::HOST).and_then(|v| v.to_str().ok()) {
+        if !is_local_host(h) {
+            return Ok(error(403, "forbidden host"));
+        }
+    }
+
     let method = req.method().clone();
     let path = req.uri().path().to_string();
     let query = req.uri().query().unwrap_or("").to_string();
@@ -249,6 +265,33 @@ async fn route(
             Err(_) => error(400, "bad scope"),
         },
 
+        // ---- Upstream proxy ----
+        (&Method::GET, ["api", "upstream"]) => {
+            let up = state
+                .upstream()
+                .map(|u| format!("{}:{}", u.host, u.port))
+                .unwrap_or_default();
+            json(200, &json!({ "upstream": up }))
+        }
+        (&Method::PUT, ["api", "upstream"]) => {
+            #[derive(Deserialize)]
+            struct U {
+                upstream: String,
+            }
+            match serde_json::from_slice::<U>(body) {
+                Ok(u) => {
+                    let parsed = if u.upstream.trim().is_empty() {
+                        None
+                    } else {
+                        crate::http_util::Upstream::parse(&u.upstream)
+                    };
+                    state.set_upstream(parsed);
+                    json(200, &json!({"ok": true}))
+                }
+                Err(_) => error(400, "bad request"),
+            }
+        }
+
         // ---- Findings ----
         (&Method::GET, ["api", "findings"]) => json(200, &state.findings()),
         (&Method::DELETE, ["api", "findings"]) => {
@@ -351,6 +394,7 @@ async fn repeater_send(body: &Bytes, state: &Arc<AppState>) -> FullResponse {
         &parsed.headers,
         &parsed.body,
         &state.tls_connector,
+        state.upstream(),
     )
     .await
     {
