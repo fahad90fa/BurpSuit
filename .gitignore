@@ -1,0 +1,11 @@
+# Rust build output
+/target
+**/*.rs.bk
+
+# FreeBurp runtime data (generated CA key/cert must never be committed)
+/.freeburp/
+*.pem
+*.key
+
+# Logs / scratch
+*.log

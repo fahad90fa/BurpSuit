@@ -1,0 +1,214 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>FreeBurp</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <header id="topbar">
+    <div class="brand">Free<span>Burp</span></div>
+    <nav id="tabs">
+      <button class="tab active" data-tab="proxy">Proxy</button>
+      <button class="tab" data-tab="repeater">Repeater</button>
+      <button class="tab" data-tab="intruder">Intruder</button>
+      <button class="tab" data-tab="scanner">Scanner</button>
+      <button class="tab" data-tab="decoder">Decoder</button>
+      <button class="tab" data-tab="comparer">Comparer</button>
+      <button class="tab" data-tab="options">Options</button>
+      <button class="tab" data-tab="help">Help</button>
+    </nav>
+    <div class="status" id="status"></div>
+  </header>
+
+  <main>
+    <!-- ================= PROXY ================= -->
+    <section class="panel active" id="panel-proxy">
+      <div class="toolbar">
+        <button id="intercept-toggle" class="btn">Intercept: off</button>
+        <span class="muted" id="intercept-count"></span>
+        <span class="spacer"></span>
+        <input id="history-filter" class="input" placeholder="filter host/url…">
+        <button id="clear-history" class="btn danger">Clear history</button>
+      </div>
+
+      <div id="intercept-panel" class="intercept hidden">
+        <div class="intercept-head">Held requests <span id="queue-badge" class="badge">0</span></div>
+        <div class="intercept-body">
+          <ul id="intercept-list" class="intercept-list"></ul>
+          <div class="intercept-editor">
+            <textarea id="intercept-raw" class="raw" spellcheck="false" placeholder="Select a held request…"></textarea>
+            <div class="row">
+              <button id="btn-forward" class="btn primary" disabled>Forward</button>
+              <button id="btn-drop" class="btn danger" disabled>Drop</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="split">
+        <div class="history-wrap">
+          <table id="history-table">
+            <thead>
+              <tr><th>#</th><th>Method</th><th>Host</th><th>Path</th><th>Status</th><th>Len</th><th>Type</th><th>ms</th></tr>
+            </thead>
+            <tbody id="history-body"></tbody>
+          </table>
+        </div>
+        <div class="detail">
+          <div class="detail-actions">
+            <button id="to-repeater" class="btn" disabled>→ Repeater</button>
+            <button id="to-intruder" class="btn" disabled>→ Intruder</button>
+            <button id="run-active" class="btn" disabled>Active scan</button>
+          </div>
+          <div class="reqresp">
+            <div class="pane"><div class="pane-title">Request</div><pre id="detail-req" class="raw-view"></pre></div>
+            <div class="pane"><div class="pane-title">Response</div><pre id="detail-resp" class="raw-view"></pre></div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= REPEATER ================= -->
+    <section class="panel" id="panel-repeater">
+      <div class="toolbar">
+        <input id="rep-host" class="input" placeholder="host">
+        <input id="rep-port" class="input narrow" placeholder="port" value="443">
+        <label class="chk"><input type="checkbox" id="rep-tls" checked> HTTPS</label>
+        <button id="rep-send" class="btn primary">Send</button>
+        <span class="muted" id="rep-meta"></span>
+      </div>
+      <div class="reqresp tall">
+        <div class="pane"><div class="pane-title">Request</div><textarea id="rep-req" class="raw" spellcheck="false"></textarea></div>
+        <div class="pane"><div class="pane-title">Response</div><pre id="rep-resp" class="raw-view"></pre></div>
+      </div>
+    </section>
+
+    <!-- ================= INTRUDER ================= -->
+    <section class="panel" id="panel-intruder">
+      <div class="toolbar">
+        <input id="int-host" class="input" placeholder="host">
+        <input id="int-port" class="input narrow" placeholder="port" value="443">
+        <label class="chk"><input type="checkbox" id="int-tls" checked> HTTPS</label>
+        <select id="int-attack" class="input">
+          <option value="sniper">Sniper</option>
+          <option value="batteringram">Battering ram</option>
+          <option value="pitchfork">Pitchfork</option>
+          <option value="clusterbomb">Cluster bomb</option>
+        </select>
+        <button id="int-mark" class="btn">Add § marker</button>
+        <button id="int-start" class="btn primary">Start attack</button>
+      </div>
+      <div class="intruder-grid">
+        <div class="pane">
+          <div class="pane-title">Request template (wrap positions in § §)</div>
+          <textarea id="int-template" class="raw" spellcheck="false"></textarea>
+        </div>
+        <div class="pane">
+          <div class="pane-title">Payloads <button id="int-add-set" class="btn tiny">+ set</button></div>
+          <div id="int-payloads"></div>
+        </div>
+      </div>
+      <div class="results-wrap">
+        <table id="int-results">
+          <thead><tr><th>#</th><th>Payloads</th><th>Status</th><th>Length</th><th>ms</th></tr></thead>
+          <tbody id="int-results-body"></tbody>
+        </table>
+        <pre id="int-response" class="raw-view"></pre>
+      </div>
+    </section>
+
+    <!-- ================= SCANNER ================= -->
+    <section class="panel" id="panel-scanner">
+      <div class="toolbar">
+        <span class="muted">Passive findings appear automatically. Run active scans from the Proxy tab.</span>
+        <span class="spacer"></span>
+        <button id="clear-findings" class="btn danger">Clear findings</button>
+      </div>
+      <div class="split">
+        <div class="history-wrap">
+          <table id="findings-table">
+            <thead><tr><th>Severity</th><th>Confidence</th><th>Issue</th><th>Host</th></tr></thead>
+            <tbody id="findings-body"></tbody>
+          </table>
+        </div>
+        <div class="detail">
+          <div class="pane"><div class="pane-title">Detail</div><div id="finding-detail" class="finding-detail muted">Select a finding.</div></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- ================= DECODER ================= -->
+    <section class="panel" id="panel-decoder">
+      <div class="decoder-grid">
+        <div class="pane"><div class="pane-title">Input</div><textarea id="dec-input" class="raw" spellcheck="false"></textarea></div>
+        <div class="pane"><div class="pane-title">Output</div><textarea id="dec-output" class="raw" spellcheck="false" readonly></textarea></div>
+      </div>
+      <div class="dec-ops">
+        <button class="btn" data-op="base64encode">Base64 ▸</button>
+        <button class="btn" data-op="base64decode">◂ Base64</button>
+        <button class="btn" data-op="urlencode">URL ▸</button>
+        <button class="btn" data-op="urldecode">◂ URL</button>
+        <button class="btn" data-op="urlencodeall">URL-all ▸</button>
+        <button class="btn" data-op="htmlencode">HTML ▸</button>
+        <button class="btn" data-op="htmldecode">◂ HTML</button>
+        <button class="btn" data-op="hexencode">Hex ▸</button>
+        <button class="btn" data-op="hexdecode">◂ Hex</button>
+      </div>
+    </section>
+
+    <!-- ================= COMPARER ================= -->
+    <section class="panel" id="panel-comparer">
+      <div class="toolbar"><button id="cmp-run" class="btn primary">Compare</button></div>
+      <div class="decoder-grid">
+        <div class="pane"><div class="pane-title">A</div><textarea id="cmp-a" class="raw" spellcheck="false"></textarea></div>
+        <div class="pane"><div class="pane-title">B</div><textarea id="cmp-b" class="raw" spellcheck="false"></textarea></div>
+      </div>
+      <div class="pane"><div class="pane-title">Diff</div><div id="cmp-out" class="diff"></div></div>
+    </section>
+
+    <!-- ================= OPTIONS ================= -->
+    <section class="panel" id="panel-options">
+      <div class="opt-section">
+        <h3>Match &amp; Replace rules</h3>
+        <p class="muted">Regex rules applied automatically to proxied traffic.</p>
+        <table id="rules-table">
+          <thead><tr><th>On</th><th>Type</th><th>Match (regex)</th><th>Replace</th><th>Comment</th><th></th></tr></thead>
+          <tbody id="rules-body"></tbody>
+        </table>
+        <div class="row">
+          <button id="rule-add" class="btn">+ Add rule</button>
+          <button id="rule-save" class="btn primary">Save rules</button>
+        </div>
+      </div>
+      <div class="opt-section">
+        <h3>Target scope</h3>
+        <p class="muted">One host substring per line. Empty = intercept &amp; scan everything.</p>
+        <textarea id="scope-box" class="raw short" spellcheck="false"></textarea>
+        <div class="row"><button id="scope-save" class="btn primary">Save scope</button></div>
+      </div>
+    </section>
+
+    <!-- ================= HELP ================= -->
+    <section class="panel" id="panel-help">
+      <div class="help">
+        <h2>Getting started</h2>
+        <ol>
+          <li>Configure your browser/system HTTP &amp; HTTPS proxy to point at the proxy port shown in the title bar.</li>
+          <li>Download and install the CA certificate: <a id="ca-link" href="/freeburp-ca.pem">freeburp-ca.pem</a>. Import it as a trusted <em>root</em> authority. Without this, HTTPS interception fails with certificate errors — this is TLS working as designed.</li>
+          <li>Browse your target. Requests appear under <strong>Proxy</strong>.</li>
+          <li>Toggle <strong>Intercept</strong> to hold requests and edit them before they go out.</li>
+          <li>Send interesting requests to <strong>Repeater</strong> (manual resend) or <strong>Intruder</strong> (fuzzing).</li>
+        </ol>
+        <h2>Legal &amp; ethical use</h2>
+        <p>FreeBurp is a man-in-the-middle testing tool. Only use it against systems you own or are explicitly authorised in writing to test. Unauthorised interception of traffic is illegal in most jurisdictions.</p>
+        <h2>About</h2>
+        <p>FreeBurp is an independent, open-source project. It is not affiliated with or endorsed by PortSwigger or Burp Suite.</p>
+      </div>
+    </section>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>
