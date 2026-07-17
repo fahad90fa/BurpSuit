@@ -29,6 +29,7 @@ struct Config {
     web_port: u16,
     ca_dir: PathBuf,
     headless: bool,
+    selftest: bool,
     upstream: Option<String>,
 }
 
@@ -40,6 +41,7 @@ impl Default for Config {
             web_port: 8081,
             ca_dir: PathBuf::from(".freeburp"),
             headless: false,
+            selftest: false,
             upstream: None,
         }
     }
@@ -74,6 +76,7 @@ fn parse_args() -> Config {
                 cfg.upstream = args.next();
             }
             "--headless" => cfg.headless = true,
+            "--selftest" => cfg.selftest = true,
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -165,6 +168,11 @@ fn main() {
             std::process::exit(1);
         }
     };
+
+    if cfg.selftest {
+        gui::selftest(state, rt);
+        return;
+    }
 
     rt.spawn(proxy::run(state.clone(), proxy_addr));
 

@@ -294,33 +294,17 @@ fn mono_view(ui: &mut egui::Ui, id: &str, text: &str) {
 
 impl eframe::App for FreeBurpApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        self.draw(ui);
+    }
+}
+
+impl FreeBurpApp {
+    fn draw(&mut self, ui: &mut egui::Ui) {
         self.refresh();
         let ctx = ui.ctx().clone();
 
-        ui.horizontal(|ui| {
-            ui.heading("FreeBurp");
-            ui.separator();
-            ui.selectable_value(&mut self.tab, Tab::Proxy, "Proxy");
-            ui.selectable_value(&mut self.tab, Tab::Repeater, "Repeater");
-            ui.selectable_value(&mut self.tab, Tab::Intruder, "Intruder");
-            ui.selectable_value(&mut self.tab, Tab::Scanner, "Scanner");
-            ui.selectable_value(&mut self.tab, Tab::Decoder, "Decoder");
-            ui.selectable_value(&mut self.tab, Tab::Comparer, "Comparer");
-            ui.selectable_value(&mut self.tab, Tab::Options, "Options");
-        });
-
-        let status = format!(
-            "proxy :{}   ·   {} requests   ·   {} findings{}",
-            self.state.proxy_port,
-            self.history.len(),
-            self.findings.len(),
-            self.state
-                .upstream()
-                .map(|u| format!("   ·   upstream {}:{}", u.host, u.port))
-                .unwrap_or_default()
-        );
-        ui.label(egui::RichText::new(status).weak());
-        ui.separator();
+        self.render_header(ui);
+        ui.add_space(8.0);
 
         match self.tab {
             Tab::Proxy => self.ui_proxy(ui),
@@ -337,6 +321,44 @@ impl eframe::App for FreeBurpApp {
 }
 
 impl FreeBurpApp {
+    fn render_header(&mut self, ui: &mut egui::Ui) {
+        let proxy_port = self.state.proxy_port;
+        let reqs = self.history.len();
+        let finds = self.findings.len();
+        let upstream = self.state.upstream().map(|u| format!("{}:{}", u.host, u.port));
+        let tab = &mut self.tab;
+
+        egui::Frame::NONE
+            .fill(P::PANEL)
+            .inner_margin(egui::Margin::symmetric(14, 8))
+            .show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label(egui::RichText::new("Free").size(21.0).strong().color(P::TEXT));
+                    ui.label(egui::RichText::new("Burp").size(21.0).strong().color(P::ACCENT));
+                    ui.add_space(12.0);
+                    for (t, name) in [
+                        (Tab::Proxy, "Proxy"),
+                        (Tab::Repeater, "Repeater"),
+                        (Tab::Intruder, "Intruder"),
+                        (Tab::Scanner, "Scanner"),
+                        (Tab::Decoder, "Decoder"),
+                        (Tab::Comparer, "Comparer"),
+                        (Tab::Options, "Options"),
+                    ] {
+                        animated_tab(ui, tab, t, name);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if let Some(up) = &upstream {
+                            chip(ui, &format!("upstream {up}"));
+                        }
+                        chip(ui, &format!("{finds} findings"));
+                        chip(ui, &format!("{reqs} requests"));
+                        chip(ui, &format!("proxy :{proxy_port}"));
+                    });
+                });
+            });
+    }
+
     fn ui_proxy(&mut self, ui: &mut egui::Ui) {
         let mut toggle = false;
         let mut clear = false;
@@ -377,7 +399,9 @@ impl FreeBurpApp {
             if ui.add_enabled(has_sel, egui::Button::new("Active scan")).clicked() {
                 action = Some(2);
             }
-            if !scan_status.is_empty() {
+            if scan_status == "scanning…" {
+                ui.add(egui::Spinner::new().size(16.0).color(P::ACCENT));
+            } else if !scan_status.is_empty() {
                 ui.label(scan_status);
             }
         });
@@ -528,7 +552,9 @@ impl FreeBurpApp {
                 if ui.button("Send").clicked() {
                     send = true;
                 }
-                if !meta.is_empty() {
+                if meta.as_str() == "sending…" {
+                    ui.add(egui::Spinner::new().size(16.0).color(P::ACCENT));
+                } else if !meta.is_empty() {
                     ui.label(meta.as_str());
                 }
             });
@@ -572,7 +598,9 @@ impl FreeBurpApp {
                 if ui.button("Start attack").clicked() {
                     start = true;
                 }
-                if !status_txt.is_empty() {
+                if status_txt == "running…" {
+                    ui.add(egui::Spinner::new().size(16.0).color(P::ACCENT));
+                } else if !status_txt.is_empty() {
                     ui.label(&status_txt);
                 }
             });
@@ -903,6 +931,43 @@ fn sev_colour(sev: &str) -> egui::Color32 {
     }
 }
 
+/// Render every tab through real egui layout passes with no window/GPU, to
+/// verify the GUI code doesn't panic and the fonts/theme load. Used by
+/// `--selftest` so the UI can be exercised in a headless environment.
+pub fn selftest(state: Arc<AppState>, rt: tokio::runtime::Runtime) {
+    let ctx = egui::Context::default();
+    install_fonts(&ctx);
+    install_theme(&ctx);
+    let mut app = FreeBurpApp::new(state, rt);
+
+    let tabs = [
+        (Tab::Proxy, "Proxy"),
+        (Tab::Repeater, "Repeater"),
+        (Tab::Intruder, "Intruder"),
+        (Tab::Scanner, "Scanner"),
+        (Tab::Decoder, "Decoder"),
+        (Tab::Comparer, "Comparer"),
+        (Tab::Options, "Options"),
+    ];
+    for (tab, name) in tabs {
+        app.tab = tab;
+        // Two passes so hover/selection animations interpolate too.
+        for _ in 0..2 {
+            let input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::pos2(0.0, 0.0),
+                    egui::vec2(1280.0, 820.0),
+                )),
+                ..Default::default()
+            };
+            let output = ctx.run_ui(input, |ui| app.draw(ui));
+            let _ = output.shapes;
+        }
+        println!("  [selftest] {name} tab rendered OK");
+    }
+    println!("[selftest] all tabs rendered with no panic; fonts + theme loaded");
+}
+
 /// Launch the desktop GUI. Takes ownership of the tokio runtime so background
 /// proxy tasks keep running for the lifetime of the window.
 pub fn run(state: Arc<AppState>, rt: tokio::runtime::Runtime) -> Result<(), eframe::Error> {
@@ -916,8 +981,164 @@ pub fn run(state: Arc<AppState>, rt: tokio::runtime::Runtime) -> Result<(), efra
         "FreeBurp",
         options,
         Box::new(move |cc| {
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            install_fonts(&cc.egui_ctx);
+            install_theme(&cc.egui_ctx);
             Ok(Box::new(FreeBurpApp::new(state, rt)))
         }),
     )
+}
+
+/// FreeBurp colour palette.
+struct P;
+impl P {
+    const BG: egui::Color32 = egui::Color32::from_rgb(0x17, 0x18, 0x1b);
+    const PANEL: egui::Color32 = egui::Color32::from_rgb(0x1f, 0x21, 0x25);
+    const PANEL2: egui::Color32 = egui::Color32::from_rgb(0x2a, 0x2c, 0x31);
+    const HOVER: egui::Color32 = egui::Color32::from_rgb(0x34, 0x37, 0x3d);
+    const LINE: egui::Color32 = egui::Color32::from_rgb(0x3a, 0x3d, 0x44);
+    const TEXT: egui::Color32 = egui::Color32::from_rgb(0xea, 0xea, 0xec);
+    const MUTED: egui::Color32 = egui::Color32::from_rgb(0x98, 0x9e, 0xa6);
+    const ACCENT: egui::Color32 = egui::Color32::from_rgb(0xff, 0x8c, 0x42);
+    const FIELD: egui::Color32 = egui::Color32::from_rgb(0x14, 0x15, 0x18);
+}
+
+fn install_fonts(ctx: &egui::Context) {
+    use std::sync::Arc;
+    let mut fonts = egui::FontDefinitions::default();
+    fonts.font_data.insert(
+        "dv".into(),
+        Arc::new(egui::FontData::from_static(include_bytes!("../assets/DejaVuSans.ttf"))),
+    );
+    fonts.font_data.insert(
+        "dvb".into(),
+        Arc::new(egui::FontData::from_static(include_bytes!("../assets/DejaVuSans-Bold.ttf"))),
+    );
+    fonts.font_data.insert(
+        "dvm".into(),
+        Arc::new(egui::FontData::from_static(include_bytes!("../assets/DejaVuSansMono.ttf"))),
+    );
+    fonts
+        .families
+        .entry(egui::FontFamily::Proportional)
+        .or_default()
+        .insert(0, "dv".into());
+    fonts
+        .families
+        .entry(egui::FontFamily::Monospace)
+        .or_default()
+        .insert(0, "dvm".into());
+    fonts
+        .families
+        .insert(egui::FontFamily::Name("bold".into()), vec!["dvb".into(), "dv".into()]);
+    ctx.set_fonts(fonts);
+}
+
+fn install_theme(ctx: &egui::Context) {
+    use egui::{CornerRadius, FontFamily, FontId, Stroke, TextStyle};
+    let cr = CornerRadius::same(6);
+
+    ctx.all_styles_mut(|style| {
+        style.text_styles = std::collections::BTreeMap::from([
+            (TextStyle::Heading, FontId::new(18.0, FontFamily::Name("bold".into()))),
+            (TextStyle::Body, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Button, FontId::new(14.0, FontFamily::Proportional)),
+            (TextStyle::Monospace, FontId::new(13.0, FontFamily::Monospace)),
+            (TextStyle::Small, FontId::new(11.5, FontFamily::Proportional)),
+        ]);
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+        style.spacing.interact_size.y = 28.0;
+
+        let mut v = egui::Visuals::dark();
+        v.override_text_color = Some(P::TEXT);
+        v.panel_fill = P::BG;
+        v.window_fill = P::PANEL;
+        v.window_stroke = Stroke::new(1.0, P::LINE);
+        v.extreme_bg_color = P::FIELD;
+        v.faint_bg_color = P::PANEL;
+        v.hyperlink_color = P::ACCENT;
+        v.selection.bg_fill = egui::Color32::from_rgb(0x4a, 0x38, 0x28);
+        v.selection.stroke = Stroke::new(1.0, P::ACCENT);
+
+        v.widgets.noninteractive.bg_fill = P::PANEL;
+        v.widgets.noninteractive.weak_bg_fill = P::PANEL;
+        v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, P::LINE);
+        v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, P::TEXT);
+        v.widgets.noninteractive.corner_radius = cr;
+
+        v.widgets.inactive.bg_fill = P::PANEL2;
+        v.widgets.inactive.weak_bg_fill = P::PANEL2;
+        v.widgets.inactive.bg_stroke = Stroke::new(1.0, P::LINE);
+        v.widgets.inactive.fg_stroke = Stroke::new(1.0, P::TEXT);
+        v.widgets.inactive.corner_radius = cr;
+
+        v.widgets.hovered.bg_fill = P::HOVER;
+        v.widgets.hovered.weak_bg_fill = P::HOVER;
+        v.widgets.hovered.bg_stroke = Stroke::new(1.0, P::ACCENT);
+        v.widgets.hovered.fg_stroke = Stroke::new(1.0, P::TEXT);
+        v.widgets.hovered.corner_radius = cr;
+
+        v.widgets.active.bg_fill = P::ACCENT;
+        v.widgets.active.weak_bg_fill = P::HOVER;
+        v.widgets.active.bg_stroke = Stroke::new(1.0, P::ACCENT);
+        v.widgets.active.fg_stroke = Stroke::new(1.0, egui::Color32::BLACK);
+        v.widgets.active.corner_radius = cr;
+
+        style.visuals = v;
+    });
+}
+
+fn lerp_color(a: egui::Color32, b: egui::Color32, t: f32) -> egui::Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let l = |x: u8, y: u8| (x as f32 + (y as f32 - x as f32) * t) as u8;
+    egui::Color32::from_rgb(l(a.r(), b.r()), l(a.g(), b.g()), l(a.b(), b.b()))
+}
+
+/// An animated tab with hover highlight and an accent underline on selection.
+fn animated_tab(ui: &mut egui::Ui, current: &mut Tab, this: Tab, label: &str) {
+    let font = egui::FontId::new(14.5, egui::FontFamily::Proportional);
+    let width = label.chars().count() as f32 * 8.5 + 26.0;
+    let (rect, resp) = ui.allocate_exact_size(egui::vec2(width, 34.0), egui::Sense::click());
+    let selected = *current == this;
+    let id = ui.id().with(("tab", label));
+    let hover_t = ui.ctx().animate_bool_with_time(id.with("h"), resp.hovered(), 0.12);
+    let sel_t = ui.ctx().animate_bool_with_time(id.with("s"), selected, 0.16);
+
+    let painter = ui.painter();
+    if hover_t > 0.0 {
+        let a = (hover_t * 90.0) as u8;
+        painter.rect_filled(rect, 6.0, egui::Color32::from_rgba_unmultiplied(0x34, 0x37, 0x3d, a));
+    }
+    let text_col = if selected {
+        P::TEXT
+    } else {
+        lerp_color(P::MUTED, P::TEXT, hover_t)
+    };
+    painter.text(rect.center(), egui::Align2::CENTER_CENTER, label, font, text_col);
+    if sel_t > 0.0 {
+        let w = rect.width() * 0.62 * sel_t;
+        let cx = rect.center().x;
+        let y = rect.bottom() - 4.0;
+        painter.line_segment(
+            [egui::pos2(cx - w / 2.0, y), egui::pos2(cx + w / 2.0, y)],
+            egui::Stroke::new(2.5, P::ACCENT),
+        );
+    }
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        *current = this;
+    }
+}
+
+/// A small rounded status pill.
+fn chip(ui: &mut egui::Ui, text: &str) {
+    egui::Frame::NONE
+        .fill(P::PANEL2)
+        .corner_radius(egui::CornerRadius::same(9))
+        .inner_margin(egui::Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).small().color(P::MUTED));
+        });
 }
